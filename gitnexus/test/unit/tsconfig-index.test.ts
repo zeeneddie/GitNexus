@@ -14,6 +14,7 @@ import {
   loadTsconfigIndex,
   tsconfigFor,
 } from '../../src/core/ingestion/languages/typescript/tsconfig.js';
+import { resolveTsModule } from '../../src/core/ingestion/languages/typescript/module-resolution.js';
 
 const roots: string[] = [];
 
@@ -282,5 +283,60 @@ describe('parsing', () => {
 
   it('returns null for a repo with no config at all', async () => {
     expect(await loadTsconfigIndex(repo({ 'src/a.ts': '' }))).toBeNull();
+  });
+});
+
+describe('solution-style tsconfig (references only)', () => {
+  // The Vite template: `tsconfig.json` lists no files and only references the
+  // real projects, and the alias lives in `tsconfig.app.json`. The nearest
+  // config to `src/**` is the solution file, which includes nothing, so
+  // resolving against it turned every `@/` import into a package lookup.
+  // TypeScript resolves a file against the referenced project that includes it.
+  const vite = {
+    'frontend/tsconfig.json': JSON.stringify({
+      files: [],
+      references: [{ path: './tsconfig.app.json' }, { path: './tsconfig.node.json' }],
+    }),
+    'frontend/tsconfig.app.json': JSON.stringify({
+      compilerOptions: { baseUrl: '.', paths: { '@/*': ['./src/*'] } },
+      include: ['src'],
+    }),
+    'frontend/tsconfig.node.json': JSON.stringify({ include: ['vite.config.ts'] }),
+  };
+  const files = new Set([
+    'frontend/src/pages/a.tsx',
+    'frontend/src/lib/api.ts',
+    'frontend/vite.config.ts',
+  ]);
+  const resolve = async (fromFile: string) =>
+    resolveTsModule('@/lib/api', {
+      fromFile,
+      allFilePaths: files,
+      tsconfigs: await loadTsconfigIndex(repo(vite)),
+      workspacePackages: null,
+    });
+
+  it('resolves an alias through the referenced project that includes the file', async () => {
+    expect(await resolve('frontend/src/pages/a.tsx')).toBe('frontend/src/lib/api.ts');
+  });
+
+  it('does not lend that alias to a file another referenced project includes', async () => {
+    expect(await resolve('frontend/vite.config.ts')).toBeNull();
+  });
+
+  it('keeps the nearest config when no other project includes the file', async () => {
+    const root = repo({
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: { baseUrl: '.', paths: { '@/*': ['./src/*'] } },
+        include: ['src'],
+      }),
+    });
+    const resolved = resolveTsModule('@/a', {
+      fromFile: 'scripts/x.ts',
+      allFilePaths: new Set(['src/a.ts', 'scripts/x.ts']),
+      tsconfigs: await loadTsconfigIndex(root),
+      workspacePackages: null,
+    });
+    expect(resolved).toBe('src/a.ts');
   });
 });

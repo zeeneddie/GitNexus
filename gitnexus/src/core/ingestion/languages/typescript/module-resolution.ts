@@ -40,13 +40,57 @@ import {
   substituteStar,
 } from './workspace-packages.js';
 import { resolveFile } from './file-candidates.js';
-import { tsconfigFor, type TsconfigIndex, type TsPathMapping } from './tsconfig.js';
+import {
+  tsconfigFor,
+  type TsconfigIndex,
+  type TsconfigScope,
+  type TsPathMapping,
+} from './tsconfig.js';
+import { fileSelection } from './global-declarations.js';
 
 export interface TsModuleResolutionContext {
   readonly fromFile: string;
   readonly allFilePaths: ReadonlySet<string>;
   readonly tsconfigs: TsconfigIndex | null;
   readonly workspacePackages: NodeWorkspacePackages | null;
+}
+
+const selectionByScope = new WeakMap<TsconfigScope, (file: string) => boolean>();
+const configByIndex = new WeakMap<TsconfigIndex, Map<string, TsconfigScope | null>>();
+
+function includes(scope: TsconfigScope, filePath: string): boolean {
+  let selected = selectionByScope.get(scope);
+  if (!selected) {
+    selected = fileSelection(scope);
+    selectionByScope.set(scope, selected);
+  }
+  return selected(filePath);
+}
+
+/**
+ * The config `filePath` resolves against: the nearest one, unless that config
+ * does not include the file and a configured program does. A solution-style
+ * `tsconfig.json` (`"files": []` plus `references`, as in the Vite template)
+ * includes nothing; TypeScript resolves the file against the referenced project
+ * that includes it, and so must the aliases.
+ */
+function resolutionConfig(index: TsconfigIndex | null, filePath: string): TsconfigScope | null {
+  const nearest = tsconfigFor(index, filePath);
+  if (index === null || nearest === null || !index.programs?.length) return nearest;
+  let cache = configByIndex.get(index);
+  if (!cache) {
+    cache = new Map();
+    configByIndex.set(index, cache);
+  }
+  const cached = cache.get(filePath);
+  if (cached !== undefined) return cached;
+  // Programs are deepest-first, so the first including one is the most specific.
+  const config = includes(nearest, filePath)
+    ? nearest
+    : (index.programs.find((program) => program !== nearest && includes(program, filePath)) ??
+      nearest);
+  cache.set(filePath, config);
+  return config;
 }
 
 /**
@@ -72,7 +116,7 @@ export function resolveTsModule(specifier: string, ctx: TsModuleResolutionContex
     return resolveSubpathImport(specifier, ctx);
   }
 
-  const config = tsconfigFor(ctx.tsconfigs, ctx.fromFile);
+  const config = resolutionConfig(ctx.tsconfigs, ctx.fromFile);
 
   // 3. `paths`, longest matching pattern first.
   if (config !== null && config.paths.length > 0) {

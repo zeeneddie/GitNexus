@@ -244,7 +244,7 @@ function isProjectModule(
   return nodeResolution && nodePackageIsEsm(file, packages);
 }
 
-function fileSelection(scope: TsconfigScope) {
+export function fileSelection(scope: TsconfigScope) {
   const compile = (pattern: string, exclude: boolean) => {
     // TypeScript treats brackets, braces and parentheses literally. Only *, ** and ? are wildcards.
     const tail = pattern.slice(pattern.lastIndexOf('/') + 1);
