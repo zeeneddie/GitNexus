@@ -67,16 +67,39 @@ function includes(scope: TsconfigScope, filePath: string): boolean {
   return selected(filePath);
 }
 
+/** A solution-style config (`"files": []`, no `include`) compiles nothing itself. */
+function isSolution(scope: TsconfigScope): boolean {
+  return scope.files?.length === 0 && !scope.include?.length;
+}
+
+function referencedProjectFor(
+  index: TsconfigIndex,
+  solution: TsconfigScope,
+  filePath: string,
+  seen: Set<TsconfigScope>,
+): TsconfigScope | undefined {
+  seen.add(solution);
+  for (const project of index.references?.get(solution) ?? []) {
+    if (seen.has(project)) continue;
+    const found = isSolution(project)
+      ? referencedProjectFor(index, project, filePath, seen)
+      : includes(project, filePath)
+        ? project
+        : undefined;
+    if (found) return found;
+  }
+  return undefined;
+}
+
 /**
- * The config `filePath` resolves against: the nearest one, unless that config
- * does not include the file and a configured program does. A solution-style
- * `tsconfig.json` (`"files": []` plus `references`, as in the Vite template)
- * includes nothing; TypeScript resolves the file against the referenced project
- * that includes it, and so must the aliases.
+ * The config `filePath` resolves against: the nearest one, unless that is a
+ * solution-style config (as in the Vite template). A solution includes no files,
+ * so TypeScript resolves the file against the first project it references that
+ * includes it; when none does, the nearest config is kept as before.
  */
 function resolutionConfig(index: TsconfigIndex | null, filePath: string): TsconfigScope | null {
   const nearest = tsconfigFor(index, filePath);
-  if (index === null || nearest === null || !index.programs?.length) return nearest;
+  if (index === null || nearest === null || !isSolution(nearest)) return nearest;
   let cache = configByIndex.get(index);
   if (!cache) {
     cache = new Map();
@@ -84,11 +107,7 @@ function resolutionConfig(index: TsconfigIndex | null, filePath: string): Tsconf
   }
   const cached = cache.get(filePath);
   if (cached !== undefined) return cached;
-  // Programs are deepest-first, so the first including one is the most specific.
-  const config = includes(nearest, filePath)
-    ? nearest
-    : (index.programs.find((program) => program !== nearest && includes(program, filePath)) ??
-      nearest);
+  const config = referencedProjectFor(index, nearest, filePath, new Set()) ?? nearest;
   cache.set(filePath, config);
   return config;
 }
