@@ -371,6 +371,55 @@ describe('solution-style tsconfig (references only)', () => {
     ).toBe('web/src/x.ts');
   });
 
+  it('prefers a direct reference over one reached through a nested solution', async () => {
+    const root = repo({
+      'tsconfig.json': JSON.stringify({
+        files: [],
+        references: [{ path: './nested' }, { path: './tsconfig.direct.json' }],
+      }),
+      'nested/tsconfig.json': JSON.stringify({
+        files: [],
+        references: [{ path: './tsconfig.deep.json' }],
+      }),
+      'nested/tsconfig.deep.json': JSON.stringify({
+        compilerOptions: { baseUrl: '.', paths: { '~/*': ['./deep/*'] } },
+        include: ['../src'],
+      }),
+      'tsconfig.direct.json': JSON.stringify({
+        compilerOptions: { baseUrl: '.', paths: { '~/*': ['./direct/*'] } },
+        include: ['src'],
+      }),
+    });
+    expect(
+      resolveTsModule('~/x', {
+        fromFile: 'src/a.ts',
+        allFilePaths: new Set(['src/a.ts', 'direct/x.ts', 'nested/deep/x.ts']),
+        tsconfigs: await loadTsconfigIndex(root),
+        workspacePackages: null,
+      }),
+    ).toBe('direct/x.ts');
+  });
+
+  it('selects a referenced project without include in a directory with a dot', async () => {
+    const root = repo({
+      'apps/site.com/tsconfig.json': JSON.stringify({
+        files: [],
+        references: [{ path: './tsconfig.app.json' }],
+      }),
+      'apps/site.com/tsconfig.app.json': JSON.stringify({
+        compilerOptions: { baseUrl: '.', paths: { '@/*': ['./src/*'] } },
+      }),
+    });
+    expect(
+      resolveTsModule('@/x', {
+        fromFile: 'apps/site.com/src/a.ts',
+        allFilePaths: new Set(['apps/site.com/src/a.ts', 'apps/site.com/src/x.ts']),
+        tsconfigs: await loadTsconfigIndex(root),
+        workspacePackages: null,
+      }),
+    ).toBe('apps/site.com/src/x.ts');
+  });
+
   it('prefers its own reference over a sibling project that also includes the file', async () => {
     const root = repo({
       'packages/shared/tsconfig.json': JSON.stringify({

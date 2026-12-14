@@ -76,17 +76,21 @@ function referencedProjectFor(
   index: TsconfigIndex,
   solution: TsconfigScope,
   filePath: string,
-  seen: Set<TsconfigScope>,
 ): TsconfigScope | undefined {
-  seen.add(solution);
-  for (const project of index.references?.get(solution) ?? []) {
-    if (seen.has(project)) continue;
-    const found = isSolution(project)
-      ? referencedProjectFor(index, project, filePath, seen)
-      : includes(project, filePath)
-        ? project
-        : undefined;
-    if (found) return found;
+  // Breadth-first: a project the solution references directly wins over one
+  // reached through a nested solution, as tsserver picks it.
+  const seen = new Set([solution]);
+  for (let level = [solution]; level.length; ) {
+    const nested: TsconfigScope[] = [];
+    for (const parent of level) {
+      for (const project of index.references?.get(parent) ?? []) {
+        if (seen.has(project)) continue;
+        seen.add(project);
+        if (isSolution(project)) nested.push(project);
+        else if (includes(project, filePath)) return project;
+      }
+    }
+    level = nested;
   }
   return undefined;
 }
@@ -107,7 +111,7 @@ function resolutionConfig(index: TsconfigIndex | null, filePath: string): Tsconf
   }
   const cached = cache.get(filePath);
   if (cached !== undefined) return cached;
-  const config = referencedProjectFor(index, nearest, filePath, new Set()) ?? nearest;
+  const config = referencedProjectFor(index, nearest, filePath) ?? nearest;
   cache.set(filePath, config);
   return config;
 }
