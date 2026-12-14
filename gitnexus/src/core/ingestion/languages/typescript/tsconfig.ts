@@ -71,6 +71,8 @@ export interface TsconfigIndex {
   readonly programs?: readonly TsconfigScope[];
   /** Named projects that can govern files outside a default project or solution. */
   readonly standalonePrograms?: readonly TsconfigScope[];
+  /** The projects each config references, in declaration order (configs with references only). */
+  readonly references?: ReadonlyMap<TsconfigScope, readonly TsconfigScope[]>;
   /**
    * Repo-relative paths of every file this index was built from: each config
    * read, and each path tried while following `extends` (a base that is missing
@@ -204,6 +206,15 @@ export async function loadTsconfigIndex(repoRoot: string): Promise<TsconfigIndex
   for (const program of programs)
     for (const target of references.get(program) ?? []) programs.add(target);
   const scopes = ranked.map((entry) => entry.scope);
+  const scopeByPath = new Map(ranked.map((entry) => [entry.path, entry.scope]));
+  const referenced = new Map<TsconfigScope, TsconfigScope[]>();
+  for (const entry of ranked) {
+    const targets = (references.get(entry.path) ?? []).flatMap((target) => {
+      const scope = scopeByPath.get(target);
+      return scope ? [scope] : [];
+    });
+    if (targets.length) referenced.set(entry.scope, targets);
+  }
   const standalone = ranked.filter(
     (entry) => !programs.has(entry.path) && !reads.extended.has(entry.path),
   );
@@ -212,6 +223,7 @@ export async function loadTsconfigIndex(repoRoot: string): Promise<TsconfigIndex
     scopes,
     programs: ranked.filter((entry) => programs.has(entry.path)).map((entry) => entry.scope),
     standalonePrograms: standalone.map((entry) => entry.scope),
+    references: referenced,
   };
 }
 

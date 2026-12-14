@@ -244,7 +244,7 @@ function isProjectModule(
   return nodeResolution && nodePackageIsEsm(file, packages);
 }
 
-function fileSelection(scope: TsconfigScope) {
+export function fileSelection(scope: TsconfigScope) {
   const compile = (pattern: string, exclude: boolean) => {
     // TypeScript treats brackets, braces and parentheses literally. Only *, ** and ? are wildcards.
     const tail = pattern.slice(pattern.lastIndexOf('/') + 1);
@@ -261,7 +261,13 @@ function fileSelection(scope: TsconfigScope) {
     });
   };
   const files = new Set(scope.files);
-  const include = (scope.include ?? (scope.files ? [] : [scope.dir])).map((p) => compile(p, false));
+  // The default include is everything under the config's directory; built as a
+  // glob directly, so a directory name with a dot is not taken for a file name.
+  const include = scope.include
+    ? scope.include.map((p) => compile(p, false))
+    : scope.files
+      ? []
+      : [compile(scope.dir ? `${scope.dir}/**/*` : '**/*', false)];
   const exclude = scope.exclude?.map((p) => compile(p, true)) ?? [];
   return (file: string) => {
     if (files.has(file)) return true;

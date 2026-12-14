@@ -14,6 +14,7 @@ import {
   loadTsconfigIndex,
   tsconfigFor,
 } from '../../src/core/ingestion/languages/typescript/tsconfig.js';
+import { resolveTsModule } from '../../src/core/ingestion/languages/typescript/module-resolution.js';
 
 const roots: string[] = [];
 
@@ -282,5 +283,244 @@ describe('parsing', () => {
 
   it('returns null for a repo with no config at all', async () => {
     expect(await loadTsconfigIndex(repo({ 'src/a.ts': '' }))).toBeNull();
+  });
+});
+
+describe('solution-style tsconfig (references only)', () => {
+  // The Vite template: `tsconfig.json` lists no files and only references the
+  // real projects, and the alias lives in `tsconfig.app.json`. The nearest
+  // config to `src/**` is the solution file, which includes nothing, so
+  // resolving against it turned every `@/` import into a package lookup.
+  // TypeScript resolves a file against the referenced project that includes it.
+  const vite = {
+    'frontend/tsconfig.json': JSON.stringify({
+      files: [],
+      references: [{ path: './tsconfig.app.json' }, { path: './tsconfig.node.json' }],
+    }),
+    'frontend/tsconfig.app.json': JSON.stringify({
+      compilerOptions: { baseUrl: '.', paths: { '@/*': ['./src/*'] } },
+      include: ['src'],
+    }),
+    'frontend/tsconfig.node.json': JSON.stringify({ include: ['vite.config.ts'] }),
+  };
+  const files = new Set([
+    'frontend/src/pages/a.tsx',
+    'frontend/src/lib/api.ts',
+    'frontend/vite.config.ts',
+  ]);
+  const resolve = async (fromFile: string) =>
+    resolveTsModule('@/lib/api', {
+      fromFile,
+      allFilePaths: files,
+      tsconfigs: await loadTsconfigIndex(repo(vite)),
+      workspacePackages: null,
+    });
+
+  it('resolves an alias through the referenced project that includes the file', async () => {
+    expect(await resolve('frontend/src/pages/a.tsx')).toBe('frontend/src/lib/api.ts');
+  });
+
+  it('does not lend that alias to a file another referenced project includes', async () => {
+    expect(await resolve('frontend/vite.config.ts')).toBeNull();
+  });
+
+  it('takes the first referenced project that includes the file, in declaration order', async () => {
+    const root = repo({
+      'tsconfig.json': JSON.stringify({
+        files: [],
+        references: [{ path: './tsconfig.one.json' }, { path: './tsconfig.two.json' }],
+      }),
+      'tsconfig.one.json': JSON.stringify({
+        compilerOptions: { baseUrl: '.', paths: { '~/*': ['./one/*'] } },
+        include: ['src'],
+        exclude: ['src/skip'],
+      }),
+      'tsconfig.two.json': JSON.stringify({
+        compilerOptions: { baseUrl: '.', paths: { '~/*': ['./two/*'] } },
+        include: ['src'],
+      }),
+    });
+    const tsconfigs = await loadTsconfigIndex(root);
+    const allFilePaths = new Set(['src/a.ts', 'src/skip/b.ts', 'one/x.ts', 'two/x.ts']);
+    const from = (fromFile: string) =>
+      resolveTsModule('~/x', { fromFile, allFilePaths, tsconfigs, workspacePackages: null });
+    expect(from('src/a.ts')).toBe('one/x.ts');
+    // Excluded from the first project, so the second one governs it.
+    expect(from('src/skip/b.ts')).toBe('two/x.ts');
+  });
+
+  it('follows a solution referenced by a solution', async () => {
+    const root = repo({
+      'tsconfig.json': JSON.stringify({ files: [], references: [{ path: './web' }] }),
+      'web/tsconfig.json': JSON.stringify({
+        files: [],
+        references: [{ path: './tsconfig.app.json' }],
+      }),
+      'web/tsconfig.app.json': JSON.stringify({
+        compilerOptions: { baseUrl: '.', paths: { '@/*': ['./src/*'] } },
+        include: ['src'],
+      }),
+    });
+    expect(
+      resolveTsModule('@/x', {
+        fromFile: 'web/src/a.ts',
+        allFilePaths: new Set(['web/src/a.ts', 'web/src/x.ts']),
+        tsconfigs: await loadTsconfigIndex(root),
+        workspacePackages: null,
+      }),
+    ).toBe('web/src/x.ts');
+  });
+
+  it('prefers a direct reference over one reached through a nested solution', async () => {
+    const root = repo({
+      'tsconfig.json': JSON.stringify({
+        files: [],
+        references: [{ path: './nested' }, { path: './tsconfig.direct.json' }],
+      }),
+      'nested/tsconfig.json': JSON.stringify({
+        files: [],
+        references: [{ path: './tsconfig.deep.json' }],
+      }),
+      'nested/tsconfig.deep.json': JSON.stringify({
+        compilerOptions: { baseUrl: '.', paths: { '~/*': ['./deep/*'] } },
+        include: ['../src'],
+      }),
+      'tsconfig.direct.json': JSON.stringify({
+        compilerOptions: { baseUrl: '.', paths: { '~/*': ['./direct/*'] } },
+        include: ['src'],
+      }),
+    });
+    expect(
+      resolveTsModule('~/x', {
+        fromFile: 'src/a.ts',
+        allFilePaths: new Set(['src/a.ts', 'direct/x.ts', 'nested/deep/x.ts']),
+        tsconfigs: await loadTsconfigIndex(root),
+        workspacePackages: null,
+      }),
+    ).toBe('direct/x.ts');
+  });
+
+  it('selects a referenced project without include in a directory with a dot', async () => {
+    const root = repo({
+      'apps/site.com/tsconfig.json': JSON.stringify({
+        files: [],
+        references: [{ path: './tsconfig.app.json' }],
+      }),
+      'apps/site.com/tsconfig.app.json': JSON.stringify({
+        compilerOptions: { baseUrl: '.', paths: { '@/*': ['./src/*'] } },
+      }),
+    });
+    expect(
+      resolveTsModule('@/x', {
+        fromFile: 'apps/site.com/src/a.ts',
+        allFilePaths: new Set(['apps/site.com/src/a.ts', 'apps/site.com/src/x.ts']),
+        tsconfigs: await loadTsconfigIndex(root),
+        workspacePackages: null,
+      }),
+    ).toBe('apps/site.com/src/x.ts');
+  });
+
+  it('prefers its own reference over a sibling project that also includes the file', async () => {
+    const root = repo({
+      'packages/shared/tsconfig.json': JSON.stringify({
+        files: [],
+        references: [{ path: './tsconfig.lib.json' }],
+      }),
+      'packages/shared/tsconfig.lib.json': JSON.stringify({
+        compilerOptions: { baseUrl: '.', paths: { '~/*': ['src/*'] } },
+        include: ['src'],
+      }),
+      'packages/app-with-long-name/tsconfig.json': JSON.stringify({
+        compilerOptions: { baseUrl: '.', paths: { '~/*': ['src/*'] } },
+        include: ['src', '../shared/src'],
+      }),
+    });
+    expect(
+      resolveTsModule('~/x', {
+        fromFile: 'packages/shared/src/y.ts',
+        allFilePaths: new Set([
+          'packages/shared/src/x.ts',
+          'packages/shared/src/y.ts',
+          'packages/app-with-long-name/src/x.ts',
+        ]),
+        tsconfigs: await loadTsconfigIndex(root),
+        workspacePackages: null,
+      }),
+    ).toBe('packages/shared/src/x.ts');
+  });
+
+  // Without a solution-style nearest config nothing changes: the nearest config
+  // governs, also when its include or exclude leaves the file out.
+  it.each([
+    {
+      name: 'monorepo test outside the package include',
+      files: {
+        'tsconfig.json': JSON.stringify({ compilerOptions: { baseUrl: '.' } }),
+        'packages/a/tsconfig.json': JSON.stringify({
+          compilerOptions: { baseUrl: '.', paths: { '@/*': ['src/*'] } },
+          include: ['src'],
+        }),
+      },
+      all: ['packages/a/src/x.ts', 'packages/a/test/x.test.ts'],
+      from: 'packages/a/test/x.test.ts',
+      specifier: '@/x',
+      expected: 'packages/a/src/x.ts',
+    },
+    {
+      name: 'directory name with a dot, no include',
+      files: {
+        'tsconfig.json': JSON.stringify({ compilerOptions: { baseUrl: '.' } }),
+        'apps/site.com/tsconfig.json': JSON.stringify({
+          compilerOptions: { baseUrl: '.', paths: { '@/*': ['src/*'] } },
+        }),
+      },
+      all: ['apps/site.com/src/x.ts', 'apps/site.com/src/y.ts'],
+      from: 'apps/site.com/src/y.ts',
+      specifier: '@/x',
+      expected: 'apps/site.com/src/x.ts',
+    },
+    {
+      name: 'file excluded by the root config and included by another project',
+      files: {
+        'tsconfig.json': JSON.stringify({
+          compilerOptions: { baseUrl: '.', paths: { '@/*': ['src/*'] } },
+          include: ['src'],
+          exclude: ['src/**/*.test.ts'],
+        }),
+        'e2e/tsconfig.json': JSON.stringify({
+          compilerOptions: { baseUrl: '.' },
+          include: ['../src', '.'],
+        }),
+      },
+      all: ['src/a.ts', 'src/a.test.ts'],
+      from: 'src/a.test.ts',
+      specifier: '@/a',
+      expected: 'src/a.ts',
+    },
+  ])('keeps the nearest config: $name', async ({ files, all, from, specifier, expected }) => {
+    expect(
+      resolveTsModule(specifier, {
+        fromFile: from,
+        allFilePaths: new Set(all),
+        tsconfigs: await loadTsconfigIndex(repo(files)),
+        workspacePackages: null,
+      }),
+    ).toBe(expected);
+  });
+
+  it('keeps the nearest config when no other project includes the file', async () => {
+    const root = repo({
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: { baseUrl: '.', paths: { '@/*': ['./src/*'] } },
+        include: ['src'],
+      }),
+    });
+    const resolved = resolveTsModule('@/a', {
+      fromFile: 'scripts/x.ts',
+      allFilePaths: new Set(['src/a.ts', 'scripts/x.ts']),
+      tsconfigs: await loadTsconfigIndex(root),
+      workspacePackages: null,
+    });
+    expect(resolved).toBe('src/a.ts');
   });
 });

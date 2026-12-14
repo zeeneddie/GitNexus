@@ -40,13 +40,80 @@ import {
   substituteStar,
 } from './workspace-packages.js';
 import { resolveFile } from './file-candidates.js';
-import { tsconfigFor, type TsconfigIndex, type TsPathMapping } from './tsconfig.js';
+import {
+  tsconfigFor,
+  type TsconfigIndex,
+  type TsconfigScope,
+  type TsPathMapping,
+} from './tsconfig.js';
+import { fileSelection } from './global-declarations.js';
 
 export interface TsModuleResolutionContext {
   readonly fromFile: string;
   readonly allFilePaths: ReadonlySet<string>;
   readonly tsconfigs: TsconfigIndex | null;
   readonly workspacePackages: NodeWorkspacePackages | null;
+}
+
+const selectionByScope = new WeakMap<TsconfigScope, (file: string) => boolean>();
+const configByIndex = new WeakMap<TsconfigIndex, Map<string, TsconfigScope | null>>();
+
+function includes(scope: TsconfigScope, filePath: string): boolean {
+  let selected = selectionByScope.get(scope);
+  if (!selected) {
+    selected = fileSelection(scope);
+    selectionByScope.set(scope, selected);
+  }
+  return selected(filePath);
+}
+
+/** A solution-style config (`"files": []`, no `include`) compiles nothing itself. */
+function isSolution(scope: TsconfigScope): boolean {
+  return scope.files?.length === 0 && !scope.include?.length;
+}
+
+function referencedProjectFor(
+  index: TsconfigIndex,
+  solution: TsconfigScope,
+  filePath: string,
+): TsconfigScope | undefined {
+  // Breadth-first: a project the solution references directly wins over one
+  // reached through a nested solution, as tsserver picks it.
+  const seen = new Set([solution]);
+  for (let level = [solution]; level.length; ) {
+    const nested: TsconfigScope[] = [];
+    for (const parent of level) {
+      for (const project of index.references?.get(parent) ?? []) {
+        if (seen.has(project)) continue;
+        seen.add(project);
+        if (isSolution(project)) nested.push(project);
+        else if (includes(project, filePath)) return project;
+      }
+    }
+    level = nested;
+  }
+  return undefined;
+}
+
+/**
+ * The config `filePath` resolves against: the nearest one, unless that is a
+ * solution-style config (as in the Vite template). A solution includes no files,
+ * so TypeScript resolves the file against the first project it references that
+ * includes it; when none does, the nearest config is kept as before.
+ */
+function resolutionConfig(index: TsconfigIndex | null, filePath: string): TsconfigScope | null {
+  const nearest = tsconfigFor(index, filePath);
+  if (index === null || nearest === null || !isSolution(nearest)) return nearest;
+  let cache = configByIndex.get(index);
+  if (!cache) {
+    cache = new Map();
+    configByIndex.set(index, cache);
+  }
+  const cached = cache.get(filePath);
+  if (cached !== undefined) return cached;
+  const config = referencedProjectFor(index, nearest, filePath) ?? nearest;
+  cache.set(filePath, config);
+  return config;
 }
 
 /**
@@ -72,7 +139,7 @@ export function resolveTsModule(specifier: string, ctx: TsModuleResolutionContex
     return resolveSubpathImport(specifier, ctx);
   }
 
-  const config = tsconfigFor(ctx.tsconfigs, ctx.fromFile);
+  const config = resolutionConfig(ctx.tsconfigs, ctx.fromFile);
 
   // 3. `paths`, longest matching pattern first.
   if (config !== null && config.paths.length > 0) {
